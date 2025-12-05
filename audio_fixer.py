@@ -10,6 +10,8 @@ Audio Fixer - инструмент для обработки аудиофайл�
 import argparse
 import os
 import sys
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict
 
@@ -94,28 +96,89 @@ def trim_silences(audio: AudioSegment,
     return result
 
 
+def _build_atempo_filter(speed_factor: float) -> str:
+    """
+    Строит цепочку фильтров atempo для ffmpeg.
+    
+    atempo поддерживает значения от 0.5 до 100.0,
+    но для качества лучше использовать цепочку фильтров.
+    """
+    filters = []
+    
+    # Для ускорения > 2.0 применяем несколько фильтров
+    remaining = speed_factor
+    while remaining > 2.0:
+        filters.append("atempo=2.0")
+        remaining /= 2.0
+    
+    # Для замедления < 0.5 применяем несколько фильтров
+    while remaining < 0.5:
+        filters.append("atempo=0.5")
+        remaining /= 0.5
+    
+    # Добавляем оставшееся значение
+    if remaining != 1.0:
+        filters.append(f"atempo={remaining}")
+    
+    return ",".join(filters) if filters else "atempo=1.0"
+
+
 def change_speed(audio: AudioSegment, speed_factor: float) -> AudioSegment:
     """
-    Изменяет скорость воспроизведения аудио.
+    Изменяет скорость воспроизведения аудио без изменения тона.
     
-    Примечание: этот метод изменяет тон. Для сохранения тона
-    нужен ffmpeg с фильтром atempo.
+    Использует ffmpeg с фильтром atempo для time-stretching.
     
     Args:
         audio: AudioSegment объект
         speed_factor: Коэффициент скорости (0.5 = в 2 раза медленнее, 2.0 = в 2 раза быстрее)
     
     Returns:
-        Аудио с изменённой скоростью
+        Аудио с изменённой скоростью (тон сохранён)
     """
-    # Изменяем frame_rate для изменения скорости
-    # Это также изменит тон
-    new_frame_rate = int(audio.frame_rate * speed_factor)
+    if speed_factor == 1.0:
+        return audio
     
-    # Применяем новый frame_rate и конвертируем обратно
-    return audio._spawn(audio.raw_data, overrides={
-        "frame_rate": new_frame_rate
-    }).set_frame_rate(audio.frame_rate)
+    # Создаём временные файлы
+    with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as input_tmp:
+        input_path = input_tmp.name
+    with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as output_tmp:
+        output_path = output_tmp.name
+    
+    try:
+        # Сохраняем аудио во временный файл
+        audio.export(input_path, format='wav')
+        
+        # Строим фильтр atempo
+        atempo_filter = _build_atempo_filter(speed_factor)
+        
+        # Вызываем ffmpeg
+        cmd = [
+            'ffmpeg', '-y',
+            '-i', input_path,
+            '-filter:a', atempo_filter,
+            '-vn',  # без видео
+            output_path
+        ]
+        
+        result = subprocess.run(
+            cmd, 
+            capture_output=True, 
+            text=True
+        )
+        
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg error: {result.stderr}")
+        
+        # Загружаем результат
+        return AudioSegment.from_file(output_path, format='wav')
+        
+    finally:
+        # Удаляем временные файлы
+        if os.path.exists(input_path):
+            os.unlink(input_path)
+        if os.path.exists(output_path):
+            os.unlink(output_path)
 
 
 def process_audio(input_path: str, output_path: str,
